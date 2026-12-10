@@ -11,8 +11,9 @@ import requests
 TZ_TW = ZoneInfo("Asia/Taipei")
 STATE_FILE = "state.json"
 
-TEST_MODE = True
-IGNORE_DEDUP_FOR_TEST = True
+# 正式盤中模式：週一至週五 09:00 ~ 13:30 執行並推播
+TEST_MODE = False
+IGNORE_DEDUP_FOR_TEST = False
 
 TWSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -25,15 +26,18 @@ ETF_CONFIG = {
     "market": "tse",
     "premium_threshold_pct": 1.0,
     "discount_threshold_pct": -1.0,
+    # True：在 09:00 ~ 13:30 每次執行都傳送成交價、預估淨值與折溢價
+    # False：僅在折溢價達到上方門檻時才推播
     "report_every_run": True,
 }
 
 
 def is_tw_market_open(now: datetime.datetime) -> bool:
+    """確認是否為週一至週五 09:00 ~ 13:30 台灣時間"""
     if now.weekday() >= 5:
         return False
     current_hm = now.hour * 100 + now.minute
-    return 900 <= current_hm <= 1335
+    return 900 <= current_hm <= 1330
 
 
 def load_state() -> dict:
@@ -97,17 +101,14 @@ def _extract_est_nav_from_text(text: str, code: str) -> float | None:
     """
     normalized = re.sub(r"\s+", " ", text)
 
-    # 1. 若有明確「預估淨值」字樣且緊跟數值
     m_direct = re.search(r"預估淨值[^0-9\-+]{0,20}(\d+\.\d{2,4})", normalized)
     if m_direct:
         val = parse_price(m_direct.group(1))
         if val is not None:
             return val
 
-    # 2. 在 009826 出現位置後方找連續小數：[昨收淨值, 預估淨值, ...]
     for m in re.finditer(rf"\b{re.escape(code)}\b", normalized):
         tail = normalized[m.end() : m.end() + 180]
-        # 只取到 '%' 之前避免混到漲跌幅或折溢價幅度
         nums = re.findall(r"\b(\d+\.\d{2,4})\b", tail)
         valid_nums = [parse_price(n) for n in nums]
         valid_nums = [n for n in valid_nums if n is not None]
@@ -199,7 +200,7 @@ def extract_deal_price(row: dict) -> tuple[float | None, str]:
 def main() -> None:
     now = datetime.datetime.now(TZ_TW)
     if not TEST_MODE and not is_tw_market_open(now):
-        print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] 非盤中監測時段，略過。")
+        print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] 非週一至週五 09:00~13:30 傳送時段，略過。")
         return
 
     code = ETF_CONFIG["code"]
