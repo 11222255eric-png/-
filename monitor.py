@@ -16,17 +16,25 @@ STATE_FILE = "state.json"
 TEST_MODE = True
 IGNORE_DEDUP_FOR_TEST = True
 
-HEADERS = {
+TWSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Referer": "https://mis.twse.com.tw/stock/fibest.jsp",
+}
+
+BLK_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": "https://www.blackrock.com/tw/ishares/inav",
 }
 
 ETF_CONFIG = {
     "code": "009826",
     "name": "貝萊德世界股票",
     "market": "tse",
-    # 若想指定固定淨值測試可填數字（例如 9.74）；留 None 則自動抓淨值，抓不到退回昨收參考價 y
-    "inav": None,
     "premium_threshold_pct": 1.0,
     "discount_threshold_pct": -1.0,
     "report_every_run": True,
@@ -73,7 +81,8 @@ def parse_price(raw_val: object) -> float | None:
         return None
     try:
         val = float(str(raw_val).replace(",", "").strip())
-        return val if val > 0 else None
+        # 009826 淨值合理區間保護（避免抓到年份、代號或百分比）
+        return val if 1.0 <= val <= 500.0 else None
     except (ValueError, TypeError):
         return None
 
@@ -88,7 +97,7 @@ def fetch_twse_quote(market: str, code: str) -> dict | None:
     }
 
     time.sleep(random.uniform(1.0, 2.0))
-    resp = requests.get(url, params=params, headers=HEADERS, timeout=15)
+    resp = requests.get(url, params=params, headers=TWSE_HEADERS, timeout=15)
     resp.raise_for_status()
     data = resp.json()
 
@@ -98,39 +107,69 @@ def fetch_twse_quote(market: str, code: str) -> dict | None:
     return None
 
 
-def fetch_nav_from_web(code: str) -> tuple[float | None, str]:
-    """嘗試從公開網頁擷取淨值，抓不到則回傳 (None, "")"""
-    if code == "009826":
-        sources = [
-            ("BlackRock 官網", "https://www.blackrock.com/tw/products/351824/"),
-            ("玩股網淨值頁", "https://www.wantgoo.com/stock/etf/009826/discount-premium"),
-        ]
-        for label, url in sources:
-            try:
-                resp = requests.get(
-                    url,
-                    headers={"User-Agent": HEADERS["User-Agent"]},
-                    timeout=12,
-                )
-                if resp.status_code != 200:
-                    continue
-                patterns = [
-                    r"淨值[^0-9]{0,25}(\d+\.\d{2,4})",
-                    r"NAV[^0-9]{0,25}(\d+\.\d{2,4})",
-                ]
-                for pat in patterns:
-                    m = re.search(pat, resp.text, flags=re.IGNORECASE)
-                    if m:
-                        val = parse_price(m.group(1))
-                        if val is not None:
-                            return val, f"{label}淨值"
-            except Exception as e:
-                print(f"[WARN] 抓取 {label} 淨值失敗：{e}")
-    return None, ""
+def _extract_inav_from_html(html: str, code: str) -> float | None:
+    """從貝萊德網頁內容中擷取即時預估淨值（iNAV）"""
+    # 1. 若有 JSON 欄位包含 iNAV / intradayNav / indicativeNav 等字樣
+    json_patterns = [
+        rf'"{code}"[^}}]{{0,300}}?"(?:inav|intradayNav|indicativeNav|nav)"\s*:\s*"?(\d+\.\d{{2,4}})"?',
+        r'"(?:inav|intradayNav|indicativeNav)"\s*:\s*"?(\d+\.\d{2,4})"?',
+    ]
+    for pat in json_patterns:
+        m = re.search(pat, html, flags=re.IGNORECASE)
+        if m:
+            val = parse_price(m.group(1))
+            if val is not None:
+                return val
+
+    # 2. 去除 HTML tag 後，在「即時預估淨值」或「iNAV」附近找數值
+    clean_text = re.sub(r"<script[^>]*>.*?</script>", " ", html, flags=re.S | re.I)
+    clean_text = re.sub(r"<style[^>]*>.*?</style>", " ", clean_text, flags=re.S | re.I)
+    clean_text = re.sub(r"<[^>]+>", " ", clean_text)
+    clean_text = re.sub(r"\s+", " ", clean_text)
+
+    text_patterns = [
+        rf"{code}[^\d]{{0,40}}(?:即時預估淨值|iNAV|淨值)[^\d]{{0,20}}(\d+\.\d{{2,4}})",
+        r"(?:即時預估淨值|iNAV)[^\d]{0,25}(\d+\.\d{2,4})",
+    ]
+    for pat in text_patterns:
+        m = re.search(pat, clean_text, flags=re.IGNORECASE)
+        if m:
+            val = parse_price(m.group(1))
+            if val is not None:
+                return val
+
+    return None
+
+
+def fetch_blackrock_realtime_nav(code: str) -> tuple[float, str]:
+    """
+    從貝萊德網站抓取即時淨值（不使用昨收淨值）。
+    若無法取得，直接丟出例外提醒。
+    """
+    urls = [
+        ("貝萊德 iNAV 頁", "https://www.blackrock.com/tw/ishares/inav"),
+        ("貝萊德 009826 產品頁", "https://www.blackrock.com/tw/products/351824/"),
+    ]
+    errors: list[str] = []
+
+    for label, url in urls:
+        try:
+            resp = requests.get(url, headers=BLK_HEADERS, timeout=15)
+            resp.raise_for_status()
+            nav = _extract_inav_from_html(resp.text, code)
+            if nav is not None:
+                return nav, f"淨值（{label}）"
+            errors.append(f"{label} 回應成功但未解析出淨值數字（可能為前端動態渲染或版面調整）")
+        except Exception as e:
+            errors.append(f"{label} 請求失敗：{e}")
+
+    raise RuntimeError(
+        "無法從貝萊德網站取得即時淨值（已停用昨收淨值備援）：\n" + "\n".join(errors)
+    )
 
 
 def extract_deal_price(row: dict) -> tuple[float | None, str]:
-    """優先取證交所成交價 z；無成交時退回最佳買價/賣價/昨收參考價"""
+    """優先取證交所成交價 z；無成交時退回最佳買價/賣價"""
     deal = parse_price(row.get("z"))
     if deal is not None:
         return deal, "成交價"
@@ -142,10 +181,6 @@ def extract_deal_price(row: dict) -> tuple[float | None, str]:
     best_asks = [p for p in (row.get("a") or "").split("_") if parse_price(p)]
     if best_asks:
         return parse_price(best_asks[0]), "最佳賣價（無成交）"
-
-    prev_close = parse_price(row.get("y"))
-    if prev_close is not None:
-        return prev_close, "昨收參考價（無成交）"
 
     return None, "無價格"
 
@@ -166,25 +201,11 @@ def main() -> None:
 
     deal_price, price_label = extract_deal_price(row)
     if deal_price is None:
-        raise RuntimeError(f"無法取得 {code} ({name}) 成交價／參考價")
+        raise RuntimeError(f"無法取得 {code} ({name}) 成交價／委買委賣價")
 
-    manual_nav = parse_price(ETF_CONFIG.get("inav"))
-    if manual_nav is not None:
-        nav = manual_nav
-        nav_label = "淨值（手動）"
-    else:
-        web_nav, web_source = fetch_nav_from_web(code)
-        if web_nav is not None:
-            nav = web_nav
-            nav_label = f"淨值（{web_source}）"
-        else:
-            nav = parse_price(row.get("y"))
-            nav_label = "淨值（證交所昨收備援）"
-
-    if nav is None or nav <= 0:
-        raise RuntimeError(f"無法取得 {code} ({name}) 淨值")
-
+    nav, nav_label = fetch_blackrock_realtime_nav(code)
     premium_pct = (deal_price - nav) / nav * 100.0
+
     up_th = ETF_CONFIG.get("premium_threshold_pct")
     dn_th = ETF_CONFIG.get("discount_threshold_pct")
     report_every_run = bool(ETF_CONFIG.get("report_every_run", False))
@@ -222,7 +243,7 @@ def main() -> None:
                 {"name": nav_label, "value": f"**{nav:.2f}**", "inline": True},
                 {"name": "折溢價", "value": f"**{premium_pct:+.2f}%**", "inline": True},
             ],
-            "footer": {"text": f"證交所資料｜{now.strftime('%Y-%m-%d %H:%M')}"},
+            "footer": {"text": f"證交所＋貝萊德｜{now.strftime('%Y-%m-%d %H:%M')}"},
         }
         send_discord(content=summary_line, embeds=[embed])
         if state_changed:
