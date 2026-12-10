@@ -9,9 +9,18 @@ import requests
 TZ_TW = ZoneInfo("Asia/Taipei")
 STATE_FILE = "state.json"
 
-# 監測清單範例：
-# market: "tse" (上市) 或 "otc" (上櫃)
-# mode: "price" (個股價格) 或 "etf_premium" (ETF 折溢價)
+# 測試開關：
+# TEST_MODE = True -> 忽略 09:00~13:35 與週末限制，現在執行就會抓資料並推播
+# IGNORE_DEDUP_FOR_TEST = True -> 測試期間每次執行都允許推播，方便連續測試
+TEST_MODE = True
+IGNORE_DEDUP_FOR_TEST = True
+
+# 監測清單設定：
+# - mode: "price"（個股到價）或 "etf_premium"（ETF 折溢價）
+# - inav: 該 ETF 的估計淨值（iNAV）；若留 None，會先用昨收價 y 代替做粗估測試
+# - premium_threshold_pct: 溢價門檻（%），例如 1.0 表示市價高於淨值 >= 1.0% 推播
+# - discount_threshold_pct: 折價門檻（%），例如 -1.0 表示市價低於淨值 <= -1.0% 推播（可設 None 關閉）
+# - report_every_run: True 表示每次排程都推播一次目前折溢價狀態
 WATCHLIST = [
     {
         "code": "2330",
@@ -26,8 +35,10 @@ WATCHLIST = [
         "name": "元大台灣50",
         "market": "tse",
         "mode": "etf_premium",
-        "premium_threshold_pct": 1.0,   # 溢價 >= 1.0% 提醒
-        "discount_threshold_pct": -1.0, # 折價 <= -1.0% 提醒
+        "inav": None,
+        "premium_threshold_pct": 1.0,
+        "discount_threshold_pct": -1.0,
+        "report_every_run": True,
     },
 ]
 
@@ -52,21 +63,18 @@ def save_state(state: dict) -> None:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def send_telegram(text: str) -> None:
-    token = os.environ.get("TG_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TG_CHAT_ID", "").strip()
-    if not token or not chat_id:
-        print("[WARN] 未設定 TG_BOT_TOKEN 或 TG_CHAT_ID，改印至 Console：")
-        print(text)
-        return
+def send_discord(content: str, embeds: list[dict] | None = None) -> None:
+    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    if not webhook_url:
+        raise RuntimeError(
+            "找不到環境變數 DISCORD_WEBHOOK_URL！請確認已在 GitHub Secrets 設定，且 main.yml 有傳入 env。"
+        )
 
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-    }
-    resp = requests.post(url, json=payload, timeout=15)
+    payload: dict = {"content": content}
+    if embeds:
+        payload["embeds"] = embeds[:10]
+
+    resp = requests.post(webhook_url, json=payload, timeout=15)
     resp.raise_for_status()
 
 
@@ -84,8 +92,7 @@ def fetch_twse_quotes(items: list[dict]) -> dict[str, dict]:
         "Referer": "https://mis.twse.com.tw/stock/fibest.jsp",
     }
 
-    # 避免連續請求過快
-    time.sleep(random.uniform(1.0, 2.5))
+    time.sleep(random.uniform(1.0, 2.0))
     resp = requests.get(url, params=params, headers=headers, timeout=15)
     resp.raise_for_status()
     data = resp.json()
@@ -98,25 +105,27 @@ def fetch_twse_quotes(items: list[dict]) -> dict[str, dict]:
     return result
 
 
-def parse_price(raw_val: str | None) -> float | None:
-    if not raw_val or raw_val == "-":
+def parse_price(raw_val: object) -> float | None:
+    if raw_val is None or raw_val == "" or raw_val == "-":
         return None
     try:
         val = float(raw_val)
         return val if val > 0 else None
-    except ValueError:
+    except (ValueError, TypeError):
         return None
 
 
 def main() -> None:
     now = datetime.datetime.now(TZ_TW)
-    if not is_tw_market_open(now):
+    if not TEST_MODE and not is_tw_market_open(now):
         print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] 非盤中監測時段，略過。")
         return
 
     quotes = fetch_twse_quotes(WATCHLIST)
     state = load_state()
-    alerts = []
+    embeds: list[dict] = []
+    state_changed = False
+    today_str = now.strftime("%Y-%m-%d")
 
     for item in WATCHLIST:
         code = item["code"]
@@ -126,66 +135,130 @@ def main() -> None:
             print(f"[WARN] 查無 {code} ({name}) 報價")
             continue
 
-        # 'z' 為最近一筆成交價；若尚未成交則退回最佳買價 'b' 第一檔
+        # 優先取最新成交價 'z'；若無成交（如收盤後或尚未撮合）則依序退回最佳買價 'b'、最佳賣價 'a'、昨收 'y'
         price = parse_price(row.get("z"))
+        price_source = "最新成交價"
         if price is None:
-            best_bids = (row.get("b") or "").split("_")
-            price = parse_price(best_bids[0] if best_bids else None)
+            best_bids = [p for p in (row.get("b") or "").split("_") if parse_price(p)]
+            best_asks = [p for p in (row.get("a") or "").split("_") if parse_price(p)]
+            if best_bids:
+                price = parse_price(best_bids[0])
+                price_source = "最佳買價"
+            elif best_asks:
+                price = parse_price(best_asks[0])
+                price_source = "最佳賣價"
+            else:
+                price = parse_price(row.get("y"))
+                price_source = "昨收參考價"
 
         if price is None:
             continue
 
-        mode = item["mode"]
-        alert_key = None
-        msg = None
+        mode = item.get("mode")
 
         if mode == "price":
-            high = item.get("target_high")
-            low = item.get("target_low")
+            high = parse_price(item.get("target_high"))
+            low = parse_price(item.get("target_low"))
+            alert_key = None
+            title = None
+            desc = None
+            color = 0x3498DB
+
             if high is not None and price >= high:
                 alert_key = f"{code}_high_{high}"
-                msg = f"📈 <b>{name} ({code})</b> 觸及高價目標\n現價：<b>{price}</b>（設定 ≥ {high}）"
+                title = f"📈 {name} ({code}) 觸及高價目標"
+                desc = f"{price_source}：**{price:.2f}**（設定門檻 ≥ {high}）"
+                color = 0xE74C3C
             elif low is not None and price <= low:
                 alert_key = f"{code}_low_{low}"
-                msg = f"📉 <b>{name} ({code})</b> 觸及低價目標\n現價：<b>{price}</b>（設定 ≤ {low}）"
+                title = f"📉 {name} ({code}) 觸及低價目標"
+                desc = f"{price_source}：**{price:.2f}**（設定門檻 ≤ {low}）"
+                color = 0x2ECC71
+            elif TEST_MODE:
+                title = f"🧪 [測試快照] {name} ({code})"
+                desc = (
+                    f"{price_source}：**{price:.2f}**\n"
+                    f"設定區間：{low if low is not None else '-'} ～ {high if high is not None else '-'}"
+                )
+                color = 0x3498DB
+
+            can_send = IGNORE_DEDUP_FOR_TEST or (alert_key and state.get(alert_key) != today_str)
+            if title and desc and (can_send or (TEST_MODE and not alert_key)):
+                embeds.append({
+                    "title": title,
+                    "description": desc,
+                    "color": color,
+                    "footer": {"text": f"台股監測｜{now.strftime('%Y-%m-%d %H:%M')}"},
+                })
+                if alert_key and not IGNORE_DEDUP_FOR_TEST:
+                    state[alert_key] = today_str
+                    state_changed = True
 
         elif mode == "etf_premium":
-            # 範例邏輯：若你另外有即時淨值來源，可將 nav 替換為即時估計淨值
-            # 此處先以參考價/前收 'y' 作示範占位，實務請接即時 iNAV 來源
-            inav = parse_price(item.get("inav_override")) or parse_price(row.get("y"))
-            if inav and inav > 0:
-                diff_pct = (price - inav) / inav * 100.0
-                up_th = item.get("premium_threshold_pct", 1.0)
-                dn_th = item.get("discount_threshold_pct", -1.0)
-                if diff_pct >= up_th:
-                    alert_key = f"{code}_prem_{up_th}"
-                    msg = (
-                        f"⚠️ <b>{name} ({code})</b> 溢價幅度達標\n"
-                        f"市價：{price}｜參考淨值：{inav}\n"
-                        f"折溢價：<b>+{diff_pct:.2f}%</b>（門檻 ≥ +{up_th}%）"
-                    )
-                elif diff_pct <= dn_th:
-                    alert_key = f"{code}_disc_{dn_th}"
-                    msg = (
-                        f"🎯 <b>{name} ({code})</b> 折價幅度達標\n"
-                        f"市價：{price}｜參考淨值：{inav}\n"
-                        f"折溢價：<b>{diff_pct:.2f}%</b>（門檻 ≤ {dn_th}%）"
-                    )
+            inav = parse_price(item.get("inav"))
+            inav_source = "估計淨值 (iNAV)"
+            if inav is None:
+                inav = parse_price(row.get("y"))
+                inav_source = "昨收參考價（測試替代）"
 
-        if alert_key and msg:
-            last_triggered_date = state.get(alert_key)
-            today_str = now.strftime("%Y-%m-%d")
-            # 同一天同一個警示條件只推播一次，避免重複通知
-            if last_triggered_date != today_str:
-                alerts.append(msg)
-                state[alert_key] = today_str
+            if inav is None or inav <= 0:
+                continue
 
-    if alerts:
-        header = f"🕒 <b>台股盤中警示</b>（{now.strftime('%H:%M')}）\n\n"
-        send_telegram(header + "\n\n".join(alerts))
-        save_state(state)
+            premium_pct = (price - inav) / inav * 100.0
+            up_th = item.get("premium_threshold_pct")
+            dn_th = item.get("discount_threshold_pct")
+            report_every_run = bool(item.get("report_every_run", False))
+
+            triggered_type = None
+            if up_th is not None and premium_pct >= float(up_th):
+                triggered_type = "premium"
+            elif dn_th is not None and premium_pct <= float(dn_th):
+                triggered_type = "discount"
+
+            alert_key = f"{code}_{triggered_type}_{today_str}" if triggered_type else None
+            should_send = False
+
+            if report_every_run or TEST_MODE:
+                should_send = True
+            elif triggered_type and (IGNORE_DEDUP_FOR_TEST or state.get(alert_key) != today_str):
+                should_send = True
+                if not IGNORE_DEDUP_FOR_TEST:
+                    state[alert_key] = today_str
+                    state_changed = True
+
+            if should_send:
+                if triggered_type == "premium":
+                    badge = "⚠️ 溢價達標"
+                    color = 0xE67E22
+                elif triggered_type == "discount":
+                    badge = "🎯 折價達標"
+                    color = 0x1ABC9C
+                else:
+                    badge = "🧪 折溢價測試回報" if TEST_MODE else "📊 折溢價回報"
+                    color = 0x95A5A6
+
+                embeds.append({
+                    "title": f"{badge}｜{name} ({code})",
+                    "color": color,
+                    "fields": [
+                        {"name": price_source, "value": f"**{price:.2f}**", "inline": True},
+                        {"name": inav_source, "value": f"**{inav:.2f}**", "inline": True},
+                        {"name": "折溢價幅度", "value": f"**{premium_pct:+.2f}%**", "inline": True},
+                    ],
+                    "footer": {"text": f"台股監測｜{now.strftime('%Y-%m-%d %H:%M')}"},
+                })
+
+    if embeds:
+        prefix = "🧪 **測試推播**" if TEST_MODE else "🕒 **台股盤中通知**"
+        send_discord(
+            content=f"{prefix}（{now.strftime('%Y-%m-%d %H:%M')}）",
+            embeds=embeds,
+        )
+        if state_changed:
+            save_state(state)
+        print(f"[{now.strftime('%H:%M:%S')}] 已發送 {len(embeds)} 則 Discord 通知。")
     else:
-        print(f"[{now.strftime('%H:%M:%S')}] 檢查完成，無新觸發警示。")
+        print(f"[{now.strftime('%H:%M:%S')}] 檢查完成，無新觸發通知。")
 
 
 if __name__ == "__main__":
