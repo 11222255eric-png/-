@@ -5,30 +5,18 @@ import random
 import re
 import time
 from zoneinfo import ZoneInfo
+from playwright.sync_api import sync_playwright
 import requests
 
 TZ_TW = ZoneInfo("Asia/Taipei")
 STATE_FILE = "state.json"
 
-# 測試開關：
-# TEST_MODE = True -> 忽略 09:00~13:35 與週末限制，現在執行就會抓資料並推播到 Discord
-# IGNORE_DEDUP_FOR_TEST = True -> 測試期間每次執行都允許推播
 TEST_MODE = True
 IGNORE_DEDUP_FOR_TEST = True
 
 TWSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Referer": "https://mis.twse.com.tw/stock/fibest.jsp",
-}
-
-BLK_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
-    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Referer": "https://www.blackrock.com/tw/ishares/inav",
 }
 
 ETF_CONFIG = {
@@ -42,7 +30,6 @@ ETF_CONFIG = {
 
 
 def is_tw_market_open(now: datetime.datetime) -> bool:
-    """確認是否為週一至週五 09:00 ~ 13:35 台灣時間"""
     if now.weekday() >= 5:
         return False
     current_hm = now.hour * 100 + now.minute
@@ -64,9 +51,7 @@ def save_state(state: dict) -> None:
 def send_discord(content: str, embeds: list[dict] | None = None) -> None:
     webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
     if not webhook_url:
-        raise RuntimeError(
-            "找不到環境變數 DISCORD_WEBHOOK_URL！請確認已在 GitHub Secrets 設定，且 main.yml 有傳入 env。"
-        )
+        raise RuntimeError("找不到環境變數 DISCORD_WEBHOOK_URL")
 
     payload: dict = {"content": content}
     if embeds:
@@ -81,21 +66,18 @@ def parse_price(raw_val: object) -> float | None:
         return None
     try:
         val = float(str(raw_val).replace(",", "").strip())
-        # 009826 淨值合理區間保護（避免抓到年份、代號或百分比）
         return val if 1.0 <= val <= 500.0 else None
     except (ValueError, TypeError):
         return None
 
 
 def fetch_twse_quote(market: str, code: str) -> dict | None:
-    """透過證交所 MIS 抓取指定標的報價"""
     url = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
     params = {
         "ex_ch": f"{market}_{code}.tw",
         "json": "1",
         "delay": "0",
     }
-
     time.sleep(random.uniform(1.0, 2.0))
     resp = requests.get(url, params=params, headers=TWSE_HEADERS, timeout=15)
     resp.raise_for_status()
@@ -107,34 +89,28 @@ def fetch_twse_quote(market: str, code: str) -> dict | None:
     return None
 
 
-def _extract_inav_from_html(html: str, code: str) -> float | None:
-    """從貝萊德網頁內容中擷取即時預估淨值（iNAV）"""
-    # 1. 若有 JSON 欄位包含 iNAV / intradayNav / indicativeNav 等字樣
-    json_patterns = [
-        rf'"{code}"[^}}]{{0,300}}?"(?:inav|intradayNav|indicativeNav|nav)"\s*:\s*"?(\d+\.\d{{2,4}})"?',
-        r'"(?:inav|intradayNav|indicativeNav)"\s*:\s*"?(\d+\.\d{2,4})"?',
-    ]
-    for pat in json_patterns:
-        m = re.search(pat, html, flags=re.IGNORECASE)
-        if m:
-            val = parse_price(m.group(1))
+def _extract_nav_from_rendered_text(text: str, code: str) -> float | None:
+    normalized = re.sub(r"\s+", " ", text)
+
+    # 1. 優先在包含 ETF 代號的片段中找小數淨值（例如 10.25、24.50）
+    for m in re.finditer(rf"\b{re.escape(code)}\b", normalized):
+        start = max(0, m.start() - 30)
+        end = min(len(normalized), m.end() + 140)
+        window = normalized[start:end]
+        candidates = re.findall(r"\b(\d+\.\d{2,4})\b", window)
+        for cand in candidates:
+            val = parse_price(cand)
             if val is not None:
                 return val
 
-    # 2. 去除 HTML tag 後，在「即時預估淨值」或「iNAV」附近找數值
-    clean_text = re.sub(r"<script[^>]*>.*?</script>", " ", html, flags=re.S | re.I)
-    clean_text = re.sub(r"<style[^>]*>.*?</style>", " ", clean_text, flags=re.S | re.I)
-    clean_text = re.sub(r"<[^>]+>", " ", clean_text)
-    clean_text = re.sub(r"\s+", " ", clean_text)
-
-    text_patterns = [
-        rf"{code}[^\d]{{0,40}}(?:即時預估淨值|iNAV|淨值)[^\d]{{0,20}}(\d+\.\d{{2,4}})",
-        r"(?:即時預估淨值|iNAV)[^\d]{0,25}(\d+\.\d{2,4})",
-    ]
-    for pat in text_patterns:
-        m = re.search(pat, clean_text, flags=re.IGNORECASE)
-        if m:
-            val = parse_price(m.group(1))
+    # 2. 次要：在「即時預估淨值 / iNAV」字樣附近找數值
+    for m in re.finditer(r"(?:即時預估淨值|iNAV|預估淨值)", normalized, flags=re.I):
+        start = max(0, m.start() - 30)
+        end = min(len(normalized), m.end() + 120)
+        window = normalized[start:end]
+        candidates = re.findall(r"\b(\d+\.\d{2,4})\b", window)
+        for cand in candidates:
+            val = parse_price(cand)
             if val is not None:
                 return val
 
@@ -142,34 +118,43 @@ def _extract_inav_from_html(html: str, code: str) -> float | None:
 
 
 def fetch_blackrock_realtime_nav(code: str) -> tuple[float, str]:
-    """
-    從貝萊德網站抓取即時淨值（不使用昨收淨值）。
-    若無法取得，直接丟出例外提醒。
-    """
-    urls = [
-        ("貝萊德 iNAV 頁", "https://www.blackrock.com/tw/ishares/inav"),
-        ("貝萊德 009826 產品頁", "https://www.blackrock.com/tw/products/351824/"),
-    ]
-    errors: list[str] = []
-
-    for label, url in urls:
+    """使用 Playwright 開啟貝萊德 iNAV 頁面並擷取動態渲染後的即時淨值"""
+    url = "https://www.blackrock.com/tw/ishares/inav"
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
         try:
-            resp = requests.get(url, headers=BLK_HEADERS, timeout=15)
-            resp.raise_for_status()
-            nav = _extract_inav_from_html(resp.text, code)
-            if nav is not None:
-                return nav, f"淨值（{label}）"
-            errors.append(f"{label} 回應成功但未解析出淨值數字（可能為前端動態渲染或版面調整）")
-        except Exception as e:
-            errors.append(f"{label} 請求失敗：{e}")
+            context = browser.new_context(
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                locale="zh-TW",
+            )
+            page = context.new_page()
+            page.goto(url, wait_until="domcontentloaded", timeout=45000)
 
-    raise RuntimeError(
-        "無法從貝萊德網站取得即時淨值（已停用昨收淨值備援）：\n" + "\n".join(errors)
-    )
+            # 等待動態資料載入與渲染
+            try:
+                page.wait_for_selector(f"text={code}", timeout=20000)
+            except Exception:
+                pass
+            page.wait_for_timeout(5000)
+
+            body_text = page.inner_text("body")
+            nav = _extract_nav_from_rendered_text(body_text, code)
+            if nav is not None:
+                return nav, "淨值（貝萊德即時）"
+
+            # 若仍未抓到，印出頁面片段方便除錯
+            snippet = re.sub(r"\s+", " ", body_text)[:500]
+            raise RuntimeError(
+                f"已開啟貝萊德 iNAV 頁但未能解析 {code} 淨值。頁面文字片段：{snippet}"
+            )
+        finally:
+            browser.close()
 
 
 def extract_deal_price(row: dict) -> tuple[float | None, str]:
-    """優先取證交所成交價 z；無成交時退回最佳買價/賣價"""
     deal = parse_price(row.get("z"))
     if deal is not None:
         return deal, "成交價"
