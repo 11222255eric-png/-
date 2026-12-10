@@ -89,27 +89,25 @@ def fetch_twse_quote(market: str, code: str) -> dict | None:
     return None
 
 
-def _extract_nav_from_rendered_text(text: str, code: str) -> float | None:
+def _extract_nav_from_text(text: str, code: str) -> float | None:
     normalized = re.sub(r"\s+", " ", text)
 
-    # 1. 優先在包含 ETF 代號的片段中找小數淨值（例如 10.25、24.50）
+    # 1. 在 ETF 代號附近找小數淨值
     for m in re.finditer(rf"\b{re.escape(code)}\b", normalized):
-        start = max(0, m.start() - 30)
-        end = min(len(normalized), m.end() + 140)
+        start = max(0, m.start() - 20)
+        end = min(len(normalized), m.end() + 180)
         window = normalized[start:end]
-        candidates = re.findall(r"\b(\d+\.\d{2,4})\b", window)
-        for cand in candidates:
+        for cand in re.findall(r"\b(\d+\.\d{2,4})\b", window):
             val = parse_price(cand)
             if val is not None:
                 return val
 
-    # 2. 次要：在「即時預估淨值 / iNAV」字樣附近找數值
-    for m in re.finditer(r"(?:即時預估淨值|iNAV|預估淨值)", normalized, flags=re.I):
-        start = max(0, m.start() - 30)
-        end = min(len(normalized), m.end() + 120)
+    # 2. 在估計淨值 / iNAV 關鍵字附近找數值
+    for m in re.finditer(r"(?:即時預估淨值|估計淨值|iNAV|預估淨值|淨值)", normalized, flags=re.I):
+        start = max(0, m.start() - 20)
+        end = min(len(normalized), m.end() + 160)
         window = normalized[start:end]
-        candidates = re.findall(r"\b(\d+\.\d{2,4})\b", window)
-        for cand in candidates:
+        for cand in re.findall(r"\b(\d+\.\d{2,4})\b", window):
             val = parse_price(cand)
             if val is not None:
                 return val
@@ -118,10 +116,15 @@ def _extract_nav_from_rendered_text(text: str, code: str) -> float | None:
 
 
 def fetch_blackrock_realtime_nav(code: str) -> tuple[float, str]:
-    """使用 Playwright 開啟貝萊德 iNAV 頁面並擷取動態渲染後的即時淨值"""
+    """使用 Playwright 開啟貝萊德 iNAV 頁，並同時檢查 frames 與網路回應"""
     url = "https://www.blackrock.com/tw/ishares/inav"
+    matched_responses: list[str] = []
+
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
         try:
             context = browser.new_context(
                 user_agent=(
@@ -131,24 +134,55 @@ def fetch_blackrock_realtime_nav(code: str) -> tuple[float, str]:
                 locale="zh-TW",
             )
             page = context.new_page()
-            page.goto(url, wait_until="domcontentloaded", timeout=45000)
 
-            # 等待動態資料載入與渲染
+            def handle_response(resp):
+                try:
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if any(k in ctype for k in ("json", "text", "javascript", "xml")):
+                        body = resp.text()
+                        if code in body:
+                            matched_responses.append(f"{resp.url} -> {body[:300]}")
+                except Exception:
+                    pass
+
+            page.on("response", handle_response)
+            page.goto(url, wait_until="domcontentloaded", timeout=45000)
             try:
-                page.wait_for_selector(f"text={code}", timeout=20000)
+                page.wait_for_load_state("networkidle", timeout=15000)
             except Exception:
                 pass
-            page.wait_for_timeout(5000)
 
-            body_text = page.inner_text("body")
-            nav = _extract_nav_from_rendered_text(body_text, code)
-            if nav is not None:
-                return nav, "淨值（貝萊德即時）"
+            # 最多輪詢約 15 秒，等動態表格或 iframe 出現 009826
+            last_frames_info: list[str] = []
+            for _ in range(5):
+                last_frames_info = []
+                for idx, frame in enumerate(page.frames):
+                    try:
+                        ftext = frame.inner_text("body")
+                    except Exception:
+                        ftext = ""
+                    cleaned = re.sub(r"\s+", " ", ftext).strip()
+                    if cleaned:
+                        src_tag = "主頁" if frame == page.main_frame else f"Frame#{idx}"
+                        last_frames_info.append(f"[{src_tag} url={frame.url}] {cleaned[:200]}")
+                        if code in cleaned:
+                            nav = _extract_nav_from_text(cleaned, code)
+                            if nav is not None:
+                                return nav, f"淨值（貝萊德 {src_tag}）"
 
-            # 若仍未抓到，印出頁面片段方便除錯
-            snippet = re.sub(r"\s+", " ", body_text)[:500]
+                for resp_snippet in matched_responses:
+                    nav = _extract_nav_from_text(resp_snippet, code)
+                    if nav is not None:
+                        return nav, "淨值（貝萊德資料回應）"
+
+                page.wait_for_timeout(3000)
+
+            debug_msg = "\n".join(last_frames_info[:5])
+            resp_msg = "\n".join(matched_responses[:3])
             raise RuntimeError(
-                f"已開啟貝萊德 iNAV 頁但未能解析 {code} 淨值。頁面文字片段：{snippet}"
+                f"已開啟貝萊德 iNAV 頁（共 {len(page.frames)} 個 frame）但未能解析 {code} 淨值。\n"
+                f"Frames 摘要：\n{debug_msg or '(無文字)'}\n"
+                f"含 {code} 的網路回應：\n{resp_msg or '(無)'}"
             )
         finally:
             browser.close()
