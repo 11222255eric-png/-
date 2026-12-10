@@ -89,34 +89,38 @@ def fetch_twse_quote(market: str, code: str) -> dict | None:
     return None
 
 
-def _extract_nav_from_text(text: str, code: str) -> float | None:
+def _extract_est_nav_from_text(text: str, code: str) -> float | None:
+    """
+    優先抓取「預估淨值」：
+    表格常見順序為：代號/簡稱 -> 昨收淨值 -> 預估淨值 -> 淨值漲跌幅 -> ...
+    因此若代號後方連續出現兩個小數，第二個通常就是「預估淨值」。
+    """
     normalized = re.sub(r"\s+", " ", text)
 
-    # 1. 在 ETF 代號附近找小數淨值
-    for m in re.finditer(rf"\b{re.escape(code)}\b", normalized):
-        start = max(0, m.start() - 20)
-        end = min(len(normalized), m.end() + 180)
-        window = normalized[start:end]
-        for cand in re.findall(r"\b(\d+\.\d{2,4})\b", window):
-            val = parse_price(cand)
-            if val is not None:
-                return val
+    # 1. 若有明確「預估淨值」字樣且緊跟數值
+    m_direct = re.search(r"預估淨值[^0-9\-+]{0,20}(\d+\.\d{2,4})", normalized)
+    if m_direct:
+        val = parse_price(m_direct.group(1))
+        if val is not None:
+            return val
 
-    # 2. 在估計淨值 / iNAV 關鍵字附近找數值
-    for m in re.finditer(r"(?:即時預估淨值|估計淨值|iNAV|預估淨值|淨值)", normalized, flags=re.I):
-        start = max(0, m.start() - 20)
-        end = min(len(normalized), m.end() + 160)
-        window = normalized[start:end]
-        for cand in re.findall(r"\b(\d+\.\d{2,4})\b", window):
-            val = parse_price(cand)
-            if val is not None:
-                return val
+    # 2. 在 009826 出現位置後方找連續小數：[昨收淨值, 預估淨值, ...]
+    for m in re.finditer(rf"\b{re.escape(code)}\b", normalized):
+        tail = normalized[m.end() : m.end() + 180]
+        # 只取到 '%' 之前避免混到漲跌幅或折溢價幅度
+        nums = re.findall(r"\b(\d+\.\d{2,4})\b", tail)
+        valid_nums = [parse_price(n) for n in nums]
+        valid_nums = [n for n in valid_nums if n is not None]
+        if len(valid_nums) >= 2:
+            return valid_nums[1]
+        if len(valid_nums) == 1:
+            return valid_nums[0]
 
     return None
 
 
-def fetch_blackrock_realtime_nav(code: str) -> tuple[float, str]:
-    """使用 Playwright 開啟貝萊德 iNAV 頁，並同時檢查 frames 與網路回應"""
+def fetch_blackrock_estimated_nav(code: str) -> tuple[float, str]:
+    """使用 Playwright 檢查主頁與所有 iframe，擷取「預估淨值」"""
     url = "https://www.blackrock.com/tw/ishares/inav"
     matched_responses: list[str] = []
 
@@ -141,7 +145,7 @@ def fetch_blackrock_realtime_nav(code: str) -> tuple[float, str]:
                     if any(k in ctype for k in ("json", "text", "javascript", "xml")):
                         body = resp.text()
                         if code in body:
-                            matched_responses.append(f"{resp.url} -> {body[:300]}")
+                            matched_responses.append(body)
                 except Exception:
                     pass
 
@@ -152,38 +156,26 @@ def fetch_blackrock_realtime_nav(code: str) -> tuple[float, str]:
             except Exception:
                 pass
 
-            # 最多輪詢約 15 秒，等動態表格或 iframe 出現 009826
-            last_frames_info: list[str] = []
             for _ in range(5):
-                last_frames_info = []
                 for idx, frame in enumerate(page.frames):
                     try:
                         ftext = frame.inner_text("body")
                     except Exception:
                         ftext = ""
-                    cleaned = re.sub(r"\s+", " ", ftext).strip()
-                    if cleaned:
-                        src_tag = "主頁" if frame == page.main_frame else f"Frame#{idx}"
-                        last_frames_info.append(f"[{src_tag} url={frame.url}] {cleaned[:200]}")
-                        if code in cleaned:
-                            nav = _extract_nav_from_text(cleaned, code)
-                            if nav is not None:
-                                return nav, f"淨值（貝萊德 {src_tag}）"
+                    if ftext and code in ftext:
+                        est_nav = _extract_est_nav_from_text(ftext, code)
+                        if est_nav is not None:
+                            src_tag = "主頁" if frame == page.main_frame else f"Frame#{idx}"
+                            return est_nav, f"預估淨值（{src_tag}）"
 
-                for resp_snippet in matched_responses:
-                    nav = _extract_nav_from_text(resp_snippet, code)
-                    if nav is not None:
-                        return nav, "淨值（貝萊德資料回應）"
+                for body in matched_responses:
+                    est_nav = _extract_est_nav_from_text(body, code)
+                    if est_nav is not None:
+                        return est_nav, "預估淨值"
 
                 page.wait_for_timeout(3000)
 
-            debug_msg = "\n".join(last_frames_info[:5])
-            resp_msg = "\n".join(matched_responses[:3])
-            raise RuntimeError(
-                f"已開啟貝萊德 iNAV 頁（共 {len(page.frames)} 個 frame）但未能解析 {code} 淨值。\n"
-                f"Frames 摘要：\n{debug_msg or '(無文字)'}\n"
-                f"含 {code} 的網路回應：\n{resp_msg or '(無)'}"
-            )
+            raise RuntimeError(f"已開啟頁面但未能解析 {code} 預估淨值。")
         finally:
             browser.close()
 
@@ -222,8 +214,8 @@ def main() -> None:
     if deal_price is None:
         raise RuntimeError(f"無法取得 {code} ({name}) 成交價／委買委賣價")
 
-    nav, nav_label = fetch_blackrock_realtime_nav(code)
-    premium_pct = (deal_price - nav) / nav * 100.0
+    est_nav, nav_label = fetch_blackrock_estimated_nav(code)
+    premium_pct = (deal_price - est_nav) / est_nav * 100.0
 
     up_th = ETF_CONFIG.get("premium_threshold_pct")
     dn_th = ETF_CONFIG.get("discount_threshold_pct")
@@ -251,7 +243,7 @@ def main() -> None:
         summary_line = (
             f"**{name} ({code})**｜"
             f"成交價：**{deal_price:.2f}**｜"
-            f"淨值：**{nav:.2f}**｜"
+            f"預估淨值：**{est_nav:.2f}**｜"
             f"折溢價：**{premium_pct:+.2f}%**"
         )
         embed = {
@@ -259,15 +251,15 @@ def main() -> None:
             "color": 0xE67E22 if premium_pct > 0 else 0x1ABC9C,
             "fields": [
                 {"name": price_label, "value": f"**{deal_price:.2f}**", "inline": True},
-                {"name": nav_label, "value": f"**{nav:.2f}**", "inline": True},
+                {"name": nav_label, "value": f"**{est_nav:.2f}**", "inline": True},
                 {"name": "折溢價", "value": f"**{premium_pct:+.2f}%**", "inline": True},
             ],
-            "footer": {"text": f"證交所＋貝萊德｜{now.strftime('%Y-%m-%d %H:%M')}"},
+            "footer": {"text": f"證交所＋預估淨值｜{now.strftime('%Y-%m-%d %H:%M')}"},
         }
         send_discord(content=summary_line, embeds=[embed])
         if state_changed:
             save_state(state)
-        print(f"[{now.strftime('%H:%M:%S')}] 已推播 009826：{deal_price:.2f} / {nav:.2f} / {premium_pct:+.2f}%")
+        print(f"[{now.strftime('%H:%M:%S')}] 已推播 009826：成交價 {deal_price:.2f} / 預估淨值 {est_nav:.2f} / 折溢價 {premium_pct:+.2f}%")
     else:
         print(f"[{now.strftime('%H:%M:%S')}] 未達推播條件，略過。")
 
