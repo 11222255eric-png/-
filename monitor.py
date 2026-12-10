@@ -206,4 +206,61 @@ def main() -> None:
             continue
 
         premium_pct = (price - inav) / inav * 100.0
-        up_th =
+        up_th = item.get("premium_threshold_pct")
+        dn_th = item.get("discount_threshold_pct")
+        report_every_run = bool(item.get("report_every_run", False))
+
+        triggered_type = None
+        if up_th is not None and premium_pct >= float(up_th):
+            triggered_type = "premium"
+        elif dn_th is not None and premium_pct <= float(dn_th):
+            triggered_type = "discount"
+
+        alert_key = f"{code}_{triggered_type}_{today_str}" if triggered_type else None
+        should_send = False
+
+        if report_every_run or TEST_MODE:
+            should_send = True
+        elif triggered_type and (IGNORE_DEDUP_FOR_TEST or state.get(alert_key) != today_str):
+            should_send = True
+            if not IGNORE_DEDUP_FOR_TEST:
+                state[alert_key] = today_str
+                state_changed = True
+
+        if should_send:
+            if triggered_type == "premium":
+                badge = "⚠️ 溢價達標"
+                color = 0xE67E22
+            elif triggered_type == "discount":
+                badge = "🎯 折價達標"
+                color = 0x1ABC9C
+            else:
+                badge = "🧪 009826 折溢價測試" if TEST_MODE else "📊 009826 折溢價回報"
+                color = 0x3498DB
+
+            embeds.append({
+                "title": f"{badge}｜{name} ({code})",
+                "color": color,
+                "fields": [
+                    {"name": f"市價（{price_source}）", "value": f"**{price:.2f}**", "inline": True},
+                    {"name": inav_source, "value": f"**{inav:.2f}**", "inline": True},
+                    {"name": "折溢價幅度", "value": f"**{premium_pct:+.2f}%**", "inline": True},
+                ],
+                "footer": {"text": f"證交所市價＋折溢價監測｜{now.strftime('%Y-%m-%d %H:%M')}"},
+            })
+
+    if embeds:
+        prefix = "🧪 **009826 測試推播**" if TEST_MODE else "🕒 **009826 盤中折溢價通知**"
+        send_discord(
+            content=f"{prefix}（{now.strftime('%Y-%m-%d %H:%M')}）",
+            embeds=embeds,
+        )
+        if state_changed:
+            save_state(state)
+        print(f"[{now.strftime('%H:%M:%S')}] 已發送 {len(embeds)} 則 Discord 通知。")
+    else:
+        print(f"[{now.strftime('%H:%M:%S')}] 檢查完成，無新觸發通知。")
+
+
+if __name__ == "__main__":
+    main()
